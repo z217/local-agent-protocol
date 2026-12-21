@@ -199,17 +199,72 @@ func normalizeRawRecordText(rawLine, fallbackSnippet string) string {
 		}
 	}
 
+	// Antigravity USER_INPUT / PLANNER_RESPONSE / GENERIC: top-level string content
+	if content, ok := obj["content"].(string); ok && strings.TrimSpace(content) != "" {
+		// If fallbackSnippet is a PLANNER_RESPONSE tool_call snippet (not a prefix of content),
+		// let the tool_calls branch below verify it instead of returning the prose content.
+		trimmedContent := strings.TrimSpace(content)
+		if fallbackSnippet == "" || snippetMatchesNormalized(fallbackSnippet, trimmedContent, false) {
+			return trimmedContent
+		}
+	}
+
+	// Antigravity PLANNER_RESPONSE tool_calls[].name + args
+	if tcs, ok := obj["tool_calls"].([]any); ok && fallbackSnippet != "" {
+		for _, item := range tcs {
+			tc, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			toolName := firstStringField(tc, "name", "tool_name")
+			var argText string
+			switch a := tc["args"].(type) {
+			case map[string]any:
+				if b, err := json.Marshal(a); err == nil {
+					argText = string(b)
+				}
+			case string:
+				argText = a
+			}
+			candidate := strings.TrimSpace(toolName + " " + argText)
+			if candidate != "" && snippetMatchesNormalized(fallbackSnippet, candidate, false) {
+				return candidate
+			}
+		}
+	}
+
 	if t, ok := obj["text"].(string); ok && strings.TrimSpace(t) != "" {
 		return strings.TrimSpace(t)
 	}
 	if fallbackSnippet != "" {
 		// Tool-call or structured record whose indexed text_snippet is derived from tool args/name:
-		// confirm the snippet's non-empty anchor still appears in the raw JSON record.
-		if strings.Contains(trimmed, firstAnchorToken(fallbackSnippet)) {
+		// confirm the snippet's non-empty anchor still appears in either the raw JSON or decoded values.
+		anchor := firstAnchorToken(fallbackSnippet)
+		if anchor != "" && (strings.Contains(trimmed, anchor) || jsonContainsAnchor(obj, anchor)) {
 			return fallbackSnippet
 		}
 	}
 	return trimmed
+}
+
+func jsonContainsAnchor(v any, anchor string) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.Contains(x, anchor)
+	case []any:
+		for _, item := range x {
+			if jsonContainsAnchor(item, anchor) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, val := range x {
+			if jsonContainsAnchor(val, anchor) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func joinTextParts(parts []any) string {
@@ -230,8 +285,14 @@ func joinTextParts(parts []any) string {
 
 func firstAnchorToken(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 48 {
-		s = s[:48]
+	// Stop before the first newline so JSON-escaped multi-line strings match cleanly.
+	if nl := strings.IndexAny(s, "\r\n"); nl > 0 {
+		s = strings.TrimSpace(s[:nl])
+	}
+	// Truncate by rune count (never slice mid-UTF-8 rune).
+	runes := []rune(s)
+	if len(runes) > 32 {
+		return string(runes[:32])
 	}
 	return s
 }
