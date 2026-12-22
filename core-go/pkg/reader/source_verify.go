@@ -19,16 +19,29 @@ const (
 	sourceUnavailable
 )
 
-const maxRawEventReadBytes = 256 * 1024
+// maxRawEventReadBytes bounds a single JSONL record read during verification.
+// Records larger than this ceiling cannot be parsed intact and fail closed
+// instead of silently trusting cached snippets.
+const maxRawEventReadBytes = 1024 * 1024
+
+// minPrefixVerifyBytes is the minimum indexed snippet byte length allowed to
+// validate as a truncation prefix of a strictly longer disk event.
+const minPrefixVerifyBytes = 64
 
 // verifyEventSource checks that an indexed transcript event's underlying disk file still
-// exists, is a regular file, matches the recorded byte range and session identity, and has
-// not been overwritten in-place (including same-length overwrite).
-// Returns (status, normalizedText, upstreamTruncated).
-func verifyEventSource(ev store.TranscriptEvent) (sourceVerifyStatus, string, bool) {
+// exists, is a regular file, matches the recorded byte range, session identity, exact
+// intra-line ordinal (for multi-event JSONL lines), event role/kind/tool/turnID, and
+// indexed snippet prefix. It NEVER falls back to returning ev.TextSnippet as verified
+// disk content.
+func verifyEventSource(ev store.TranscriptEvent, siblings []store.TranscriptLineSibling) (sourceVerifyStatus, string, bool) {
+	provider, expectedID, ok := parseExactSessionURI(ev.SessionURI)
+	if !ok {
+		return sourceChanged, "", false
+	}
+
 	rawFile := strings.TrimSpace(ev.RawFile)
-	if rawFile == "" {
-		return sourceOK, ev.TextSnippet, false
+	if rawFile == "" || ev.RawOffset < 0 || ev.RawLen <= 0 {
+		return sourceChanged, "", false
 	}
 
 	fi, err := os.Stat(rawFile)
@@ -36,20 +49,16 @@ func verifyEventSource(ev store.TranscriptEvent) (sourceVerifyStatus, string, bo
 		if os.IsNotExist(err) {
 			return sourceChanged, "", false
 		}
-		if errors.Is(err, os.ErrPermission) {
-			return sourceUnavailable, "", false
-		}
 		return sourceUnavailable, "", false
 	}
 	if !fi.Mode().IsRegular() {
 		return sourceChanged, "", false
 	}
-
-	if ev.RawLen <= 0 {
-		return sourceOK, ev.TextSnippet, false
-	}
-	if ev.RawOffset < 0 || fi.Size() < ev.RawOffset+ev.RawLen {
+	if fi.Size() < ev.RawOffset+ev.RawLen {
 		return sourceChanged, "", false
+	}
+	if ev.RawLen > maxRawEventReadBytes {
+		return sourceUnavailable, "", false
 	}
 
 	f, err := os.Open(rawFile)
@@ -61,19 +70,12 @@ func verifyEventSource(ev store.TranscriptEvent) (sourceVerifyStatus, string, bo
 	}
 	defer f.Close()
 
-	toRead := ev.RawLen
-	rawClipped := false
-	if toRead > maxRawEventReadBytes {
-		toRead = maxRawEventReadBytes
-		rawClipped = true
-	}
-
-	buf := make([]byte, toRead)
+	buf := make([]byte, ev.RawLen)
 	n, readErr := f.ReadAt(buf, ev.RawOffset)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && n == 0 {
 		return sourceUnavailable, "", false
 	}
-	if int64(n) < toRead {
+	if int64(n) < ev.RawLen {
 		return sourceChanged, "", false
 	}
 
@@ -83,19 +85,100 @@ func verifyEventSource(ev store.TranscriptEvent) (sourceVerifyStatus, string, bo
 	}
 
 	// Verify session identity does not contradict the requested session_uri.
-	provider, expectedID, ok := parseExactSessionURI(ev.SessionURI)
-	if ok && !rawClipped {
-		if !verifyRecordOrHeaderSessionID(f, rawLine, provider, expectedID) {
-			return sourceChanged, "", false
-		}
-	}
-
-	normalized := normalizeRawRecordText(rawLine, ev.TextSnippet)
-	if !snippetMatchesNormalized(ev.TextSnippet, normalized, rawClipped) {
+	if !verifyRecordOrHeaderSessionID(f, rawLine, provider, expectedID) {
 		return sourceChanged, "", false
 	}
 
-	return sourceOK, normalized, rawClipped
+	// Re-parse the raw JSONL line using exact provider extraction rules.
+	diskEvents, parseErr := parseDiskLineEvents(provider, []byte(rawLine))
+	if parseErr != nil || len(diskEvents) == 0 {
+		return sourceChanged, "", false
+	}
+
+	var matched parsedDiskLineEvent
+	if len(siblings) > 0 {
+		if len(siblings) != len(diskEvents) {
+			return sourceChanged, "", false
+		}
+		pos := findSiblingOrdinal(ev, siblings)
+		if pos < 0 || pos >= len(diskEvents) {
+			return sourceChanged, "", false
+		}
+		matched = diskEvents[pos]
+	} else {
+		// Without sibling ordering metadata, only a 1:1 single-event line can be
+		// mapped unambiguously. Refuse multi-event lines rather than guessing.
+		if len(diskEvents) != 1 {
+			return sourceChanged, "", false
+		}
+		matched = diskEvents[0]
+	}
+
+	if ev.Role != "" && matched.Role != "" && ev.Role != matched.Role {
+		return sourceChanged, "", false
+	}
+	if ev.Kind != "" && matched.Kind != "" && ev.Kind != matched.Kind {
+		return sourceChanged, "", false
+	}
+	if ev.ToolName != "" && ev.ToolName != matched.ToolName {
+		return sourceChanged, "", false
+	}
+	if ev.TurnID != "" && matched.TurnID != "" && ev.TurnID != matched.TurnID {
+		return sourceChanged, "", false
+	}
+
+	if !strictSnippetMatchesDisk(ev.TextSnippet, matched.Text) {
+		return sourceChanged, "", false
+	}
+
+	return sourceOK, matched.Text, false
+}
+
+func findSiblingOrdinal(ev store.TranscriptEvent, siblings []store.TranscriptLineSibling) int {
+	for i, sib := range siblings {
+		if ev.ID > 0 && sib.ID > 0 {
+			if sib.ID == ev.ID && sib.Seq == ev.Seq {
+				return i
+			}
+			continue
+		}
+		if sib.Seq == ev.Seq {
+			return i
+		}
+	}
+	return -1
+}
+
+// strictSnippetMatchesDisk compares the indexed snippet strictly against the
+// freshly extracted disk event text:
+//   - An empty indexed snippet only matches an empty disk event (never bypasses
+//     non-empty disk content).
+//   - An exact match always passes.
+//   - A truncated prefix passes only when it matches the indexer's UTF-8 safe
+//     truncation prefix of a strictly longer disk event (either full 4096B cap
+//     or an explicit prefix of length >= minPrefixVerifyBytes).
+func strictSnippetMatchesDisk(indexedSnippet, diskFullText string) bool {
+	idx := strings.TrimSpace(indexedSnippet)
+	disk := strings.TrimSpace(diskFullText)
+
+	if idx == "" {
+		return disk == ""
+	}
+	if disk == "" {
+		return false
+	}
+	if idx == disk {
+		return true
+	}
+	if len(disk) > len(idx) {
+		if idx == truncateSnippetUTF8(disk, 4096) {
+			return true
+		}
+		if len(idx) >= minPrefixVerifyBytes && idx == truncateSnippetUTF8(disk, len(idx)) {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyRecordOrHeaderSessionID ensures that if session identity metadata is present in the
@@ -103,7 +186,6 @@ func verifyEventSource(ev store.TranscriptEvent) (sourceVerifyStatus, string, bo
 func verifyRecordOrHeaderSessionID(f *os.File, rawLine, provider, expectedID string) bool {
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(rawLine), &obj); err != nil {
-		// Record is no longer valid JSON at the indexed offset -> file was rewritten/replaced.
 		return false
 	}
 
@@ -121,7 +203,6 @@ func verifyRecordOrHeaderSessionID(f *os.File, rawLine, provider, expectedID str
 }
 
 func readCodexHeaderSessionID(f *os.File) string {
-	// Read only the first 16 KiB to inspect the Codex session_meta header without scanning the file.
 	var hdr [16 * 1024]byte
 	n, _ := f.ReadAt(hdr[:], 0)
 	if n == 0 {
@@ -157,169 +238,4 @@ func firstStringField(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
-}
-
-// normalizeRawRecordText extracts readable text from Codex/Claude JSONL records.
-func normalizeRawRecordText(rawLine, fallbackSnippet string) string {
-	trimmed := strings.TrimSpace(rawLine)
-	if !strings.HasPrefix(trimmed, "{") {
-		return trimmed
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-		return trimmed
-	}
-
-	// Codex response_item / message content array: payload.content[].text
-	if payload, ok := obj["payload"].(map[string]any); ok {
-		if parts, ok := payload["content"].([]any); ok {
-			if joined := joinTextParts(parts); joined != "" {
-				return joined
-			}
-		}
-		if msg, ok := payload["message"].(string); ok && strings.TrimSpace(msg) != "" {
-			return strings.TrimSpace(msg)
-		}
-		if out, ok := payload["output"].(string); ok && strings.TrimSpace(out) != "" {
-			return strings.TrimSpace(out)
-		}
-	}
-
-	// Claude Code message.content (string or array of content blocks)
-	if msg, ok := obj["message"].(map[string]any); ok {
-		switch content := msg["content"].(type) {
-		case string:
-			if s := strings.TrimSpace(content); s != "" {
-				return s
-			}
-		case []any:
-			if joined := joinTextParts(content); joined != "" {
-				return joined
-			}
-		}
-	}
-
-	// Antigravity USER_INPUT / PLANNER_RESPONSE / GENERIC: top-level string content
-	if content, ok := obj["content"].(string); ok && strings.TrimSpace(content) != "" {
-		// If fallbackSnippet is a PLANNER_RESPONSE tool_call snippet (not a prefix of content),
-		// let the tool_calls branch below verify it instead of returning the prose content.
-		trimmedContent := strings.TrimSpace(content)
-		if fallbackSnippet == "" || snippetMatchesNormalized(fallbackSnippet, trimmedContent, false) {
-			return trimmedContent
-		}
-	}
-
-	// Antigravity PLANNER_RESPONSE tool_calls[].name + args
-	if tcs, ok := obj["tool_calls"].([]any); ok && fallbackSnippet != "" {
-		for _, item := range tcs {
-			tc, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			toolName := firstStringField(tc, "name", "tool_name")
-			var argText string
-			switch a := tc["args"].(type) {
-			case map[string]any:
-				if b, err := json.Marshal(a); err == nil {
-					argText = string(b)
-				}
-			case string:
-				argText = a
-			}
-			candidate := strings.TrimSpace(toolName + " " + argText)
-			if candidate != "" && snippetMatchesNormalized(fallbackSnippet, candidate, false) {
-				return candidate
-			}
-		}
-	}
-
-	if t, ok := obj["text"].(string); ok && strings.TrimSpace(t) != "" {
-		return strings.TrimSpace(t)
-	}
-	if fallbackSnippet != "" {
-		// Tool-call or structured record whose indexed text_snippet is derived from tool args/name:
-		// confirm the snippet's non-empty anchor still appears in either the raw JSON or decoded values.
-		anchor := firstAnchorToken(fallbackSnippet)
-		if anchor != "" && (strings.Contains(trimmed, anchor) || jsonContainsAnchor(obj, anchor)) {
-			return fallbackSnippet
-		}
-	}
-	return trimmed
-}
-
-func jsonContainsAnchor(v any, anchor string) bool {
-	switch x := v.(type) {
-	case string:
-		return strings.Contains(x, anchor)
-	case []any:
-		for _, item := range x {
-			if jsonContainsAnchor(item, anchor) {
-				return true
-			}
-		}
-	case map[string]any:
-		for _, val := range x {
-			if jsonContainsAnchor(val, anchor) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func joinTextParts(parts []any) string {
-	var out []string
-	for _, item := range parts {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if t, ok := m["text"].(string); ok {
-			if s := strings.TrimSpace(t); s != "" {
-				out = append(out, s)
-			}
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-func firstAnchorToken(s string) string {
-	s = strings.TrimSpace(s)
-	// Stop before the first newline so JSON-escaped multi-line strings match cleanly.
-	if nl := strings.IndexAny(s, "\r\n"); nl > 0 {
-		s = strings.TrimSpace(s[:nl])
-	}
-	// Truncate by rune count (never slice mid-UTF-8 rune).
-	runes := []rune(s)
-	if len(runes) > 32 {
-		return string(runes[:32])
-	}
-	return s
-}
-
-func snippetMatchesNormalized(indexedSnippet, diskNormalized string, rawClipped bool) bool {
-	idx := strings.TrimSpace(indexedSnippet)
-	if idx == "" {
-		return true
-	}
-	disk := strings.TrimSpace(diskNormalized)
-	if disk == "" {
-		return false
-	}
-	if idx == disk {
-		return true
-	}
-	// LAP caps text_snippet at 4096 bytes during indexing, so diskNormalized may be longer.
-	if strings.HasPrefix(disk, idx) {
-		return true
-	}
-	if rawClipped && strings.HasPrefix(idx, disk) {
-		return true
-	}
-	// Handle minor truncation ellipsis or whitespace differences while catching content replacement.
-	trimmedIdx := strings.TrimSuffix(idx, "...")
-	if len(trimmedIdx) >= 16 && strings.Contains(disk, trimmedIdx) {
-		return true
-	}
-	return false
 }

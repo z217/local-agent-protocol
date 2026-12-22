@@ -290,6 +290,79 @@ func (s *Store) ListTranscriptEventsPage(ctx context.Context, sessionURI string,
 	return events, hasMore, totalMax, nil
 }
 
+// RawLineSiblingKey uniquely identifies one raw JSONL line inside a session.
+type RawLineSiblingKey struct {
+	RawFile   string
+	RawOffset int64
+}
+
+// TranscriptLineSibling is the minimal ordered metadata for an indexed event
+// sharing a raw JSONL line, used to map intra-line multi-event rows (e.g.
+// PLANNER_RESPONSE + multiple tool_calls) without changing the SQLite schema.
+type TranscriptLineSibling struct {
+	ID        int64
+	Seq       int
+	Role      string
+	Kind      string
+	ToolName  string
+	RawFile   string
+	RawOffset int64
+	RawLen    int64
+}
+
+// ListTranscriptLineSiblings returns, for one sessionURI and a set of raw byte
+// offsets, all indexed sibling events ordered by (seq ASC, id ASC). It reuses
+// idx_transcript_events_session(session_uri, seq) without schema changes.
+func (s *Store) ListTranscriptLineSiblings(ctx context.Context, sessionURI string, offsets []int64) (map[RawLineSiblingKey][]TranscriptLineSibling, error) {
+	out := make(map[RawLineSiblingKey][]TranscriptLineSibling)
+	if len(offsets) == 0 {
+		return out, nil
+	}
+
+	seen := make(map[int64]struct{}, len(offsets))
+	args := make([]any, 0, len(offsets)+1)
+	args = append(args, strings.TrimSpace(sessionURI))
+	placeholders := make([]string, 0, len(offsets))
+	for _, off := range offsets {
+		if off < 0 {
+			continue
+		}
+		if _, dup := seen[off]; dup {
+			continue
+		}
+		seen[off] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, off)
+	}
+	if len(placeholders) == 0 {
+		return out, nil
+	}
+
+	q := `SELECT id, seq, role, kind, COALESCE(tool_name, ''), raw_file, raw_offset, raw_len
+		FROM transcript_events
+		WHERE session_uri = ? AND raw_offset IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY seq ASC, id ASC`
+
+	rows, err := s.sqldb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var sib TranscriptLineSibling
+		if err := rows.Scan(&sib.ID, &sib.Seq, &sib.Role, &sib.Kind, &sib.ToolName, &sib.RawFile, &sib.RawOffset, &sib.RawLen); err != nil {
+			return nil, err
+		}
+		key := RawLineSiblingKey{RawFile: strings.TrimSpace(sib.RawFile), RawOffset: sib.RawOffset}
+		out[key] = append(out[key], sib)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LiteralSearchOpts configures bounded read-only substring fallback search over indexed snippets/files.
 type LiteralSearchOpts struct {
 	Needle            string

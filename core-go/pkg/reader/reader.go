@@ -185,11 +185,17 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 		if ftsErr != nil && reqCtx.Err() != nil {
 			return nil, newError(ErrTimeout, "search timed out", true)
 		}
+		ftsEvents := make([]store.TranscriptEvent, len(ftsHits))
+		for i, h := range ftsHits {
+			ftsEvents[i] = h.TranscriptEvent
+		}
+		ftsSiblings := loadSiblingsMap(reqCtx, st, ftsEvents)
 		for _, h := range ftsHits {
 			if len(hits) >= limit {
 				break
 			}
-			status, verifiedText, _ := verifyEventSource(h.TranscriptEvent)
+			sibs := lookupEventSiblings(ftsSiblings, h.TranscriptEvent)
+			status, verifiedText, _ := verifyEventSource(h.TranscriptEvent, sibs)
 			switch status {
 			case sourceChanged:
 				continue
@@ -210,11 +216,17 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 				MaxScanRows:       5000,
 			})
 			if litErr == nil {
+				litEvents := make([]store.TranscriptEvent, len(litHits))
+				for i, lh := range litHits {
+					litEvents[i] = lh.TranscriptEvent
+				}
+				litSiblings := loadSiblingsMap(reqCtx, st, litEvents)
 				for _, lh := range litHits {
 					if len(hits) >= limit {
 						break
 					}
-					status, verifiedText, _ := verifyEventSource(lh.TranscriptEvent)
+					sibs := lookupEventSiblings(litSiblings, lh.TranscriptEvent)
+					status, verifiedText, _ := verifyEventSource(lh.TranscriptEvent, sibs)
 					switch status {
 					case sourceChanged:
 						continue
@@ -251,8 +263,7 @@ func (r *Reader) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 					if len(hits) >= limit {
 						break
 					}
-					normalized := normalizeRawRecordText(h.TextSnippet, h.TextSnippet)
-					addHit(buildSearchHit(h, normalized, "disk_fallback"))
+					addHit(buildSearchHit(h, strings.TrimSpace(h.TextSnippet), "disk_fallback"))
 				}
 			}
 		}
@@ -360,7 +371,10 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (*ReadResponse, erro
 		}
 	}
 
-	if !loadedFromDB {
+	var pageSiblings map[sessionLineKey][]store.TranscriptLineSibling
+	if loadedFromDB {
+		pageSiblings = loadSiblingsMap(reqCtx, st, rawEvents)
+	} else {
 		diskEvs, diskErr := loadExactSessionFromDisk(reqCtx, provider, canonicalURI, sessionID)
 		if diskErr != nil {
 			return nil, diskErr
@@ -368,6 +382,7 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (*ReadResponse, erro
 		if len(diskEvs) == 0 {
 			return nil, newError(ErrSessionNotFound, "requested session was not found", false)
 		}
+		pageSiblings = buildInMemorySiblingsMap(diskEvs)
 		maxSeq = diskEvs[len(diskEvs)-1].Seq
 		for _, ev := range diskEvs {
 			if ev.Seq < fromSeq {
@@ -386,7 +401,8 @@ func (r *Reader) Read(ctx context.Context, req ReadRequest) (*ReadResponse, erro
 	stoppedBeforeRemaining := false
 
 	for idx, rawEv := range rawEvents {
-		status, verifiedText, rawClipped := verifyEventSource(rawEv)
+		sibs := lookupEventSiblings(pageSiblings, rawEv)
+		status, verifiedText, rawClipped := verifyEventSource(rawEv, sibs)
 		switch status {
 		case sourceChanged:
 			return nil, newError(ErrSourceChanged, "underlying transcript file was removed or modified; please search again", false)
@@ -487,12 +503,77 @@ func (r *Reader) tryBoundedSync(ctx context.Context, st *store.Store, dbPath str
 		}
 	}
 
-	_, syncErr := indexer.SyncAll(syncCtx, st, indexer.SyncOptions{
+	syncRep, syncErr := indexer.SyncAll(syncCtx, st, indexer.SyncOptions{
 		IncludeCloud: false,
 	})
 	if syncErr != nil && errors.Is(syncErr, context.DeadlineExceeded) && ctx.Err() == nil {
 		pushUnique(partialReasons, "sync_budget_exceeded")
+	} else if syncErr != nil || (syncRep != nil && len(syncRep.Warnings) > 0) {
+		pushUnique(partialReasons, "sync_failed")
 	}
+}
+
+type sessionLineKey struct {
+	sessionURI string
+	rawFile    string
+	rawOffset  int64
+}
+
+func loadSiblingsMap(ctx context.Context, st *store.Store, events []store.TranscriptEvent) map[sessionLineKey][]store.TranscriptLineSibling {
+	out := make(map[sessionLineKey][]store.TranscriptLineSibling)
+	if st == nil || len(events) == 0 {
+		return out
+	}
+	bySession := make(map[string][]int64)
+	for _, ev := range events {
+		if strings.TrimSpace(ev.RawFile) == "" || ev.RawOffset < 0 || ev.RawLen <= 0 {
+			continue
+		}
+		bySession[ev.SessionURI] = append(bySession[ev.SessionURI], ev.RawOffset)
+	}
+	for uri, offsets := range bySession {
+		sibMap, err := st.ListTranscriptLineSiblings(ctx, uri, offsets)
+		if err != nil {
+			continue
+		}
+		for k, v := range sibMap {
+			out[sessionLineKey{sessionURI: uri, rawFile: k.RawFile, rawOffset: k.RawOffset}] = v
+		}
+	}
+	return out
+}
+
+func buildInMemorySiblingsMap(events []store.TranscriptEvent) map[sessionLineKey][]store.TranscriptLineSibling {
+	out := make(map[sessionLineKey][]store.TranscriptLineSibling)
+	for _, ev := range events {
+		rf := strings.TrimSpace(ev.RawFile)
+		if rf == "" || ev.RawOffset < 0 || ev.RawLen <= 0 {
+			continue
+		}
+		key := sessionLineKey{sessionURI: ev.SessionURI, rawFile: rf, rawOffset: ev.RawOffset}
+		out[key] = append(out[key], store.TranscriptLineSibling{
+			ID:        ev.ID,
+			Seq:       ev.Seq,
+			Role:      ev.Role,
+			Kind:      ev.Kind,
+			ToolName:  ev.ToolName,
+			RawFile:   rf,
+			RawOffset: ev.RawOffset,
+			RawLen:    ev.RawLen,
+		})
+	}
+	return out
+}
+
+func lookupEventSiblings(m map[sessionLineKey][]store.TranscriptLineSibling, ev store.TranscriptEvent) []store.TranscriptLineSibling {
+	if len(m) == 0 {
+		return nil
+	}
+	return m[sessionLineKey{
+		sessionURI: ev.SessionURI,
+		rawFile:    strings.TrimSpace(ev.RawFile),
+		rawOffset:  ev.RawOffset,
+	}]
 }
 
 func loadExactSessionFromDisk(ctx context.Context, provider, canonicalURI, sessionID string) ([]store.TranscriptEvent, error) {
